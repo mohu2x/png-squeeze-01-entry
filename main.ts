@@ -419,7 +419,8 @@ function filteredCandidates(samples, width, height, bpp) {
         const pair = (previousByte << 8) | byte;
         if (seenPairs[pair] !== pairStamp) {
           seenPairs[pair] = pairStamp;
-          distinctPairs++;
+          // This candidate cannot beat the winner once its count ties.
+          if (++distinctPairs >= fewestPairs) break;
         }
         previousByte = byte;
       }
@@ -463,12 +464,35 @@ for (let i = 0; i < DISTANCE_BASE.length; i++) {
   DISTANCE_SYMBOL.fill(i, DISTANCE_BASE[i], DISTANCE_BASE[i + 1] ?? DISTANCE_SYMBOL.length);
 }
 
-function findDeflateMatchesJs(raw) {
-  const lengths = new Uint16Array(raw.length);
-  const distances = new Uint16Array(raw.length);
-  const nearby = new Uint32Array(raw.length);
+function findDeflateMatches(raw, searchScale) {
+  // Build matches directly in the reusable WASM workspace when supported.
+  const workspace = raw.length <= 0x07ffffff ? deflateParseWorkspace(raw).views : null;
+  const lengths = workspace ? workspace.lengths.fill(0) : new Uint16Array(raw.length);
+  const distances = workspace ? workspace.distances.fill(0) : new Uint16Array(raw.length);
+  const nearby = workspace ? workspace.nearby.fill(0) : new Uint32Array(raw.length);
   const shortest = raw.length < 1024 * 1024 || raw.length >= 3000000
-    ? new Uint32Array(raw.length) : null;
+    ? (workspace ? workspace.shortest.fill(0) : new Uint32Array(raw.length)) : null;
+  if (workspace) {
+    const { pointers } = deflateParseWorkspace(raw);
+    workspace.matchHead.fill(-1);
+    workspace.matchEnds.fill(0);
+    // Bound index memory while retaining the original matcher for large inputs.
+    // The indexed kernel preserves original candidate order and budget accounting.
+    if (raw.length <= 4 * 1024 * 1024) {
+      workspace.matchHead8.fill(-1);
+      DEFLATE_INDEXED_MATCH_KERNEL(pointers.raw, pointers.lengths, pointers.distances,
+        pointers.nearby, pointers.shortest, pointers.matchHead, pointers.matchPrev,
+        pointers.matchEnds, pointers.distanceSymbols, raw.length,
+        192 * searchScale, 12 * searchScale, 36 * searchScale, 96 * searchScale,
+        pointers.matchRanks, pointers.matchHead8, pointers.matchPrev8, pointers.matchRanks8);
+    } else {
+      DEFLATE_MATCH_KERNEL(pointers.raw, pointers.lengths, pointers.distances,
+        pointers.nearby, pointers.shortest, pointers.matchHead, pointers.matchPrev,
+        pointers.matchEnds, pointers.distanceSymbols, raw.length,
+        192 * searchScale, 12 * searchScale, 36 * searchScale, 96 * searchScale);
+    }
+    return { lengths, distances, nearby, shortest };
+  }
   const head = new Int32Array(1 << 17).fill(-1);
   const prev = new Int32Array(DEFLATE_WINDOW);
   const matchEnds = new Uint32Array(DEFLATE_WINDOW + 1);
@@ -488,7 +512,7 @@ function findDeflateMatchesJs(raw) {
     let bestDistance = 0;
     let first = 0;
     let closest = 0;
-    let budget = 384;
+    let budget = 192 * searchScale;
     for (let candidate = head[hash]; candidate >= oldest && budget > 0; candidate = prev[candidate & windowMask]) {
       budget--;
       // candidate < pos <= raw.length - 3, so this four-byte read is in bounds.
@@ -516,9 +540,9 @@ function findDeflateMatchesJs(raw) {
       bestTail = raw[pos + length];
       bestDistance = distance;
       if (length === maxLength) break;
-      if (length >= 128) budget = Math.min(budget, 8);
-      else if (length >= 64) budget = Math.min(budget, 24);
-      else if (length >= 16) budget = Math.min(budget, 64);
+      if (length >= 128) budget = Math.min(budget, 12 * searchScale);
+      else if (length >= 64) budget = Math.min(budget, 36 * searchScale);
+      else if (length >= 16) budget = Math.min(budget, 96 * searchScale);
     }
     if (bestDistance) {
       lengths[pos] = bestLength;
@@ -590,6 +614,31 @@ function limitedCodeLengths(frequencies, maxBits) {
     HUFFMAN_WEIGHTS[leaf] = frequencies[leaves[leaf]];
     level[leaf] = leaf;
   }
+  // The unconstrained tree has the same leaf-first tie order as package-merge.
+  // Most blocks already fit the limit, avoiding all of its repeated levels.
+  let leafHead = 0, parentHead = leaves.length;
+  while (nodes < 2 * leaves.length - 1) {
+    const left = leafHead < leaves.length &&
+      (parentHead >= nodes || HUFFMAN_WEIGHTS[leafHead] <= HUFFMAN_WEIGHTS[parentHead]) ? leafHead++ : parentHead++;
+    const right = leafHead < leaves.length &&
+      (parentHead >= nodes || HUFFMAN_WEIGHTS[leafHead] <= HUFFMAN_WEIGHTS[parentHead]) ? leafHead++ : parentHead++;
+    HUFFMAN_WEIGHTS[nodes] = HUFFMAN_WEIGHTS[left] + HUFFMAN_WEIGHTS[right];
+    HUFFMAN_LEFT[nodes] = left;
+    HUFFMAN_RIGHT[nodes++] = right;
+  }
+  HUFFMAN_COUNTS[nodes - 1] = 0;
+  for (let node = nodes - 1; node >= leaves.length; node--) {
+    const depth = HUFFMAN_COUNTS[node] + 1;
+    HUFFMAN_COUNTS[HUFFMAN_LEFT[node]] = depth;
+    HUFFMAN_COUNTS[HUFFMAN_RIGHT[node]] = depth;
+  }
+  let deepest = 0;
+  for (let leaf = 0; leaf < leaves.length; leaf++) deepest = Math.max(deepest, HUFFMAN_COUNTS[leaf]);
+  if (deepest <= maxBits) {
+    for (let leaf = 0; leaf < leaves.length; leaf++) lengths[leaves[leaf]] = HUFFMAN_COUNTS[leaf];
+    return lengths;
+  }
+  nodes = leaves.length;
   for (let depth = 1; depth < maxBits; depth++) {
     let leaf = 0, pair = 0, count = 0;
     while (count < needed && (leaf < leaves.length || pair + 1 < levelLength)) {
@@ -630,137 +679,6 @@ const PARSE_LENGTHS = Uint16Array.of(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
 
 const QUICK_PARSE_LENGTHS = Uint16Array.of(3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
   35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258, 259);
-
-function buildDeflateMatchKernel(memory) {
-  // Same hash-chain traversal as findDeflateMatchesJs, including all budgets,
-  // strict comparisons, and candidate order. All arithmetic fits in i32.
-  const unsigned = (value) => {
-    const bytes = [];
-    do { const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0)); } while (value);
-    return bytes;
-  };
-  const constant = (value) => {
-    const bytes = [0x41];
-    do {
-      const byte = value & 127; value >>= 7;
-      const done = (value === 0 && !(byte & 64)) || (value === -1 && (byte & 64));
-      bytes.push(byte | (done ? 0 : 128));
-      if (done) return bytes;
-    } while (true);
-  };
-  const parameters = ['raw', 'size', 'lengths', 'distances', 'nearby', 'shortest',
-    'head', 'prev', 'matchEnds', 'distanceSymbols'];
-  const locals = ['pos', 'a', 'b', 'c', 'prefix', 'hash', 'maxLength', 'oldest', 'bestLength',
-    'bestTail', 'bestDistance', 'first', 'closest', 'budget', 'candidate', 'distance', 'length', 'closestCode'];
-  const indices = Object.fromEntries([...parameters, ...locals].map((name, i) => [name, i]));
-  const get = name => [0x20, indices[name]];
-  const set = (name, value) => [value, 0x21, indices[name]];
-  const binary = (op, a, b) => [a, b, op];
-  const add = (a, b) => binary(0x6a, a, b);
-  const sub = (a, b) => binary(0x6b, a, b);
-  const and = (a, b) => binary(0x71, a, b);
-  const or = (a, b) => binary(0x72, a, b);
-  const shift = (a, bits) => binary(0x74, a, constant(bits));
-  const right = (a, bits) => binary(0x76, a, constant(bits));
-  const eq = (a, b) => binary(0x46, a, b);
-  const ne = (a, b) => binary(0x47, a, b);
-  const lt = (a, b) => binary(0x48, a, b);
-  const ge = (a, b) => binary(0x4e, a, b);
-  const choose = (test, yes, no) => [test, 0x04, 0x7f, yes, 0x05, no, 0x0b];
-  const when = (test, body) => [test, 0x04, 0x40, body, 0x0b];
-  const loop = (test, body) => [0x02, 0x40, 0x03, 0x40, test, 0x45, 0x0d, 1, body, 0x0c, 0, 0x0b, 0x0b];
-  const minimum = (a, b) => choose(lt(a, b), a, b);
-  const maximum = (a, b) => choose(lt(a, b), b, a);
-  const address = (name, index, width) => add(get(name), width ? shift(index, width) : index);
-  const load = (name, index, width = 0) => [address(name, index, width), [0x2d, 0x2f, 0x28][width], width, 0];
-  const save = (name, index, value, width = 2) => [address(name, index, width), value, [0x3a, 0x3b, 0x36][width], width, 0];
-  const word = index => [address('raw', index, 0), 0x28, 0, 0];
-  const packed = () => or(shift(get('distance'), 9), get('length'));
-  const symbol = distance => load('distanceSymbols', distance);
-  const body = [
-    set('pos', constant(0)),
-    loop(lt(add(get('pos'), constant(2)), get('size')), [
-      set('a', load('raw', get('pos'))), set('b', load('raw', add(get('pos'), constant(1)))),
-      set('c', load('raw', add(get('pos'), constant(2)))),
-      set('prefix', or(or(get('a'), shift(get('b'), 8)), shift(get('c'), 16))),
-      set('hash', right(binary(0x6c, or(or(shift(get('a'), 16), shift(get('b'), 8)), get('c')),
-        constant(0x9e3779b1)), 15)),
-      set('maxLength', minimum(constant(258), sub(get('size'), get('pos')))),
-      set('oldest', maximum(constant(0), sub(get('pos'), constant(32768)))),
-      set('bestLength', constant(2)), set('bestTail', get('c')), set('bestDistance', constant(0)),
-      set('first', constant(0)), set('closest', constant(0)), set('budget', constant(384)),
-      set('candidate', load('head', get('hash'), 2)),
-      loop(and(ge(get('candidate'), get('oldest')), ne(get('budget'), constant(0))), [
-        set('budget', sub(get('budget'), constant(1))),
-        when(and(eq(load('raw', add(get('candidate'), get('bestLength'))), get('bestTail')),
-          eq(and(word(get('candidate')), constant(0xffffff)), get('prefix'))), [
-          set('distance', sub(get('pos'), get('candidate'))),
-          set('length', maximum(constant(3), sub(load('matchEnds', get('distance'), 2), get('pos')))),
-          loop(and(ge(get('maxLength'), add(get('length'), constant(4))),
-            eq(word(add(get('candidate'), get('length'))), word(add(get('pos'), get('length'))))),
-            set('length', add(get('length'), constant(4)))),
-          loop(and(lt(get('length'), get('maxLength')),
-            eq(load('raw', add(get('candidate'), get('length'))), load('raw', add(get('pos'), get('length'))))),
-            set('length', add(get('length'), constant(1)))),
-          save('matchEnds', get('distance'), add(get('pos'), get('length'))),
-          when(and(ne(get('shortest'), constant(0)), and(eq(get('closest'), constant(0)), ge(get('length'), constant(4)))),
-            set('closest', packed())),
-          when(lt(get('bestLength'), get('length')), [
-            when(or(eq(get('first'), constant(0)), eq(symbol(get('distance')), symbol(right(get('first'), 9)))),
-              set('first', packed())),
-            set('bestLength', get('length')), set('bestTail', load('raw', add(get('pos'), get('length')))),
-            set('bestDistance', get('distance')),
-            set('budget', choose(eq(get('length'), get('maxLength')), constant(0),
-              choose(ge(get('length'), constant(128)), minimum(get('budget'), constant(8)),
-                choose(ge(get('length'), constant(64)), minimum(get('budget'), constant(24)),
-                  choose(ge(get('length'), constant(16)), minimum(get('budget'), constant(64)), get('budget')))))),
-          ]),
-        ]),
-        set('candidate', load('prev', and(get('candidate'), constant(32767)), 2)),
-      ]),
-      when(get('bestDistance'), [
-        save('lengths', get('pos'), get('bestLength'), 1), save('distances', get('pos'), get('bestDistance'), 1),
-        when(ne(right(get('first'), 9), get('bestDistance')), save('nearby', get('pos'), get('first'))),
-        set('closestCode', symbol(right(get('closest'), 9))),
-        when(and(ne(get('closest'), constant(0)), and(ne(get('closestCode'), symbol(get('bestDistance'))),
-          ne(get('closestCode'), symbol(right(get('first'), 9))))), save('shortest', get('pos'), get('closest'))),
-      ]),
-      save('prev', and(get('pos'), constant(32767)), load('head', get('hash'), 2)),
-      save('head', get('hash'), get('pos')),
-      set('pos', add(get('pos'), constant(1))),
-    ]),
-  ].flat(Infinity);
-  const string = value => [value.length, ...Buffer.from(value)];
-  const section = (id, contents) => { const bytes = contents.flat(Infinity); return [id, ...unsigned(bytes.length), ...bytes]; };
-  const code = [1, ...unsigned(locals.length), 0x7f, ...body, 0x0b];
-  const module = new Uint8Array([
-    0, 97, 115, 109, 1, 0, 0, 0,
-    ...section(1, [1, 0x60, parameters.length, ...parameters.map(() => 0x7f), 0]),
-    ...section(2, [1, string('env'), string('memory'), 2, 0, 1]),
-    ...section(3, [1, 0]), ...section(7, [1, string('match'), 0, 0]),
-    ...section(10, [1, unsigned(code.length), code]),
-  ]);
-  return new WebAssembly.Instance(new WebAssembly.Module(module), { env: { memory } }).exports.match;
-}
-
-function findDeflateMatches(raw) {
-  if (raw.length > 0x07ffffff) return findDeflateMatchesJs(raw);
-  const shortest = raw.length < 1024 * 1024 || raw.length >= 3000000;
-  const parseLengths = raw.length > 1024 * 1024 && raw.length < 3000000 ? QUICK_PARSE_LENGTHS : PARSE_LENGTHS;
-  // The match and parse kernels share these arrays. Clear the reused memory
-  // directly instead of allocating and copying temporary zero-filled tables.
-  const workspace = deflateParseWorkspace(raw, null, null, null, shortest ? true : null, parseLengths);
-  const { views } = workspace;
-  views.lengths.fill(0);
-  views.distances.fill(0);
-  views.nearby.fill(0);
-  views.shortest?.fill(0);
-  views.head.fill(-1);
-  views.matchEnds.fill(0);
-  DEFLATE_MATCH_KERNEL(...workspace.matchArgs);
-  workspace.lengths = views.lengths;
-  return { lengths: views.lengths, distances: views.distances, nearby: views.nearby, shortest: views.shortest ?? null };
-}
 
 function buildDeflateParseKernel() {
   // Assemble a scalar integer version of the parser below. Keeping the small
@@ -817,17 +735,16 @@ function buildDeflateParseKernel() {
       select(get('useAlternative'), get('alternativeCost'), get('offsetCost'))), suffix(length)),
     select(get('useAlternative'), get('alternativeDistance'), get('distance')), length),
   ];
-  const candidate = candidateAt(get('length'));
   // Emit the same ascending length trials with constant offsets. Nesting keeps
   // the original stopping condition and strict tie order for shorter matches.
   const sparse = values => Array.from(values).slice(0, -1).reduceRight((tail, length) =>
     when(lt(constant(length), get('nearLongest')), [candidateAt(constant(length)), tail]), []);
   const near = offset => when(binary(0x4f, sub(get('longest'), constant(offset)), get('nearLongest')),
-    [candidateAt(sub(get('longest'), constant(offset))), offset < 5 ? near(offset + 1) : []]);
+    [candidateAt(sub(get('longest'), constant(offset))), offset < 8 ? near(offset + 1) : []]);
   const closestAt = length => update(add(add(load('lengthCosts', length), get('closestCost')), suffix(length)),
     get('closestDistance'), length);
 
-  const body = [
+  const parseBody = (quick) => [
     save('suffix', get('end'), constant(0)),
     set('pos', sub(get('end'), constant(1))),
     loop(binary(0x4e, get('pos'), get('start')), [
@@ -846,8 +763,7 @@ function buildDeflateParseKernel() {
             minimum(and(get('alternative'), constant(511)), get('longest')), constant(0)), constant(0))),
         set('nearLongest', maximum(constant(3), sub(get('longest'), get('nearCount')))),
         near(0),
-        binary(0x46, load('parseLengths', constant(9), 1), constant(13)), 0x04, 0x40,
-          sparse(QUICK_PARSE_LENGTHS), 0x05, sparse(PARSE_LENGTHS), 0x0b,
+        sparse(quick ? QUICK_PARSE_LENGTHS : PARSE_LENGTHS),
         when(and(binary(0x4f, get('alternativeLength'), constant(3)), lt(get('alternativeLength'), get('nearLongest'))),
           update(add(add(load('lengthCosts', get('alternativeLength')), get('alternativeCost')), suffix(get('alternativeLength'))),
             get('alternativeDistance'), get('alternativeLength'))),
@@ -876,6 +792,8 @@ function buildDeflateParseKernel() {
       set('pos', sub(get('pos'), constant(1))),
     ]),
   ].flat(Infinity);
+  const body = [binary(0x46, load('parseLengths', constant(9), 1), constant(13)),
+    0x04, 0x40, parseBody(true), 0x05, parseBody(false), 0x0b].flat(Infinity);
   const string = (value) => [value.length, ...Buffer.from(value)];
   const section = (id, contents) => { const bytes = contents.flat(Infinity); return [id, ...unsigned(bytes.length), ...bytes]; };
   const code = [1, ...unsigned(locals.length), 0x7f, ...body, 0x0b];
@@ -891,10 +809,313 @@ function buildDeflateParseKernel() {
 }
 
 const DEFLATE_PARSE_KERNEL = buildDeflateParseKernel();
+// Keep the matcher's traversal order and lower-bound cache identical to the JS path.
+function buildDeflateMatchKernel(memory) {
+  const unsigned = (value) => {
+    const bytes = [];
+    do { const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0)); } while (value);
+    return bytes;
+  };
+  const constant = (value) => {
+    const bytes = [0x41];
+    do {
+      const byte = value & 127;
+      value >>= 7;
+      const done = (value === 0 && !(byte & 64)) || (value === -1 && (byte & 64));
+      bytes.push(byte | (done ? 0 : 128));
+      if (done) return bytes;
+    } while (true);
+  };
+  const parameters = ['raw', 'lengths', 'distances', 'nearby', 'shortest', 'head', 'prev', 'ends',
+    'symbols', 'size', 'budgetMax', 'cap128', 'cap64', 'cap16'];
+  const locals = ['pos', 'a', 'b', 'c', 'prefix', 'hash', 'maxLength', 'oldest', 'bestLength',
+    'bestDistance', 'first', 'closest', 'budget', 'candidate', 'distance', 'length', 'closestCode', 'tailBase'];
+  const wideLocals = ['tailMask', 'bestTail'];
+  const indices = Object.fromEntries([...parameters, ...locals, ...wideLocals].map((name, i) => [name, i]));
+  const get = (name) => [0x20, indices[name]];
+  const set = (name, value) => [value, 0x21, indices[name]];
+  const op = (code, a, b) => [a, b, code];
+  const add = (a, b) => op(0x6a, a, b), sub = (a, b) => op(0x6b, a, b);
+  const and = (a, b) => op(0x71, a, b), or = (a, b) => op(0x72, a, b);
+  const shift = (a, bits) => op(0x74, a, constant(bits));
+  const eq = (a, b) => op(0x46, a, b), lt = (a, b) => op(0x48, a, b);
+  const choose = (test, yes, no) => [yes, no, test, 0x1b];
+  const when = (test, body) => [test, 0x04, 0x40, body, 0x0b];
+  const both = (a, b) => [a, 0x04, 0x7f, b, 0x05, constant(0), 0x0b];
+  const branch = (test, yes, no) => [test, 0x04, 0x40, yes, 0x05, no, 0x0b];
+  const loop = (test, body) => [0x02, 0x40, 0x03, 0x40, test, 0x45, 0x0d, 1, body, 0x0c, 0, 0x0b, 0x0b];
+  const min = (a, b) => choose(lt(a, b), a, b), max = (a, b) => choose(lt(a, b), b, a);
+  const address = (name, index, bits) => add(get(name), bits ? shift(index, bits) : index);
+  const load = (name, index, bits = 0) => [address(name, index, bits), [0x2d, 0x2f, 0x28][bits], bits, 0];
+  const word = (index) => [address('raw', index, 0), 0x28, 0, 0];
+  // A longer match must agree on the eight bytes ending at bestLength.
+  // Short matches mask every byte preceding the candidate.
+  // The workspace reserves 64 leading bytes, keeping that masked load in bounds.
+  const wideConstant = (value) => {
+    value = BigInt(value);
+    const bytes = [0x42];
+    while (true) {
+      const byte = Number(value & 127n);
+      value >>= 7n;
+      const done = (value === 0n && !(byte & 64)) || (value === -1n && (byte & 64));
+      bytes.push(byte | (done ? 0 : 128));
+      if (done) return bytes;
+    }
+  };
+  const tail64 = (index) => op(0x83, [add(get('tailBase'), index), 0x29, 0, 0], get('tailMask'));
+  const save = (name, index, value, bits = 2) => [address(name, index, bits), value, [0x3a, 0x3b, 0x36][bits], bits, 0];
+  const dist = (value) => op(0x76, value, constant(9));
+  const packed = () => or(shift(get('distance'), 9), get('length'));
+  const ring = (value) => and(value, constant(32767));
+  const body = [
+    set('pos', constant(0)),
+    loop(lt(add(get('pos'), constant(2)), get('size')), [
+      set('a', load('raw', get('pos'))), set('b', load('raw', add(get('pos'), constant(1)))),
+      set('c', load('raw', add(get('pos'), constant(2)))),
+      set('prefix', or(or(get('a'), shift(get('b'), 8)), shift(get('c'), 16))),
+      set('hash', op(0x76, op(0x6c, or(or(shift(get('a'), 16), shift(get('b'), 8)), get('c')),
+        constant(0x9e3779b1 | 0)), constant(15))),
+      set('maxLength', min(constant(258), sub(get('size'), get('pos')))),
+      set('oldest', max(constant(0), sub(get('pos'), constant(32768)))),
+      set('tailMask', wideConstant(-1099511627776n)), set('bestLength', constant(2)), set('tailBase', sub(get('raw'), constant(5))), set('bestTail', tail64(get('pos'))), set('bestDistance', constant(0)),
+      set('first', constant(0)), set('closest', constant(0)), set('budget', get('budgetMax')),
+      set('candidate', load('head', get('hash'), 2)),
+      loop(and(op(0x4e, get('candidate'), get('oldest')), lt(constant(0), get('budget'))), [
+        set('budget', sub(get('budget'), constant(1))),
+        when(both(op(0x51, tail64(get('candidate')), get('bestTail')),
+          eq(and(word(get('candidate')), constant(0xffffff)), get('prefix'))), [
+          set('distance', sub(get('pos'), get('candidate'))),
+          set('length', max(constant(3), sub(load('ends', get('distance'), 2), get('pos')))),
+          loop(op(0x4c, add(get('length'), constant(4)), get('maxLength')), [
+            // Stop the word loop without loading outside the raw stream.
+            when(op(0x47, word(add(get('candidate'), get('length'))), word(add(get('pos'), get('length')))), [0x0c, 2]),
+            set('length', add(get('length'), constant(4))),
+          ]),
+          loop(lt(get('length'), get('maxLength')), [
+            when(op(0x47, load('raw', add(get('candidate'), get('length'))), load('raw', add(get('pos'), get('length')))), [0x0c, 2]),
+            set('length', add(get('length'), constant(1))),
+          ]),
+          save('ends', get('distance'), add(get('pos'), get('length'))),
+          when(and(and(op(0x47, get('shortest'), constant(0)), eq(get('closest'), constant(0))),
+            op(0x4e, get('length'), constant(4))), set('closest', packed())),
+          when(lt(get('bestLength'), get('length')), [
+            when(or(eq(get('first'), constant(0)), eq(load('symbols', get('distance')), load('symbols', dist(get('first'))))),
+              set('first', packed())),
+            set('tailMask', op(0x86, wideConstant(-1), [shift(max(constant(0), sub(constant(7), get('length'))), 3), 0xad])), set('bestLength', get('length')), set('tailBase', sub(add(get('raw'), get('length')), constant(7))), set('bestTail', tail64(get('pos'))),
+            set('bestDistance', get('distance')),
+            branch(eq(get('length'), get('maxLength')), set('budget', constant(0)), [
+              when(op(0x4e, get('length'), constant(16)), set('budget', min(get('budget'),
+                choose(op(0x4e, get('length'), constant(128)), get('cap128'),
+                  choose(op(0x4e, get('length'), constant(64)), get('cap64'), get('cap16')))))),
+            ]),
+          ]),
+        ]),
+        set('candidate', load('prev', ring(get('candidate')), 2)),
+      ]),
+      when(get('bestDistance'), [
+        save('lengths', get('pos'), get('bestLength'), 1), save('distances', get('pos'), get('bestDistance'), 1),
+        when(op(0x47, dist(get('first')), get('bestDistance')), save('nearby', get('pos'), get('first'))),
+        set('closestCode', load('symbols', dist(get('closest')))),
+        when(and(op(0x47, get('closest'), constant(0)), and(
+          op(0x47, get('closestCode'), load('symbols', get('bestDistance'))),
+          op(0x47, get('closestCode'), load('symbols', dist(get('first')))))), save('shortest', get('pos'), get('closest'))),
+      ]),
+      save('prev', ring(get('pos')), load('head', get('hash'), 2)), save('head', get('hash'), get('pos')),
+      set('pos', add(get('pos'), constant(1))),
+    ]),
+  ].flat(Infinity);
+  const string = (value) => [value.length, ...Buffer.from(value)];
+  const section = (id, contents) => { const bytes = contents.flat(Infinity); return [id, ...unsigned(bytes.length), ...bytes]; };
+  const code = [2, ...unsigned(locals.length), 0x7f, ...unsigned(wideLocals.length), 0x7e, ...body, 0x0b];
+  const module = new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [1, 0x60, parameters.length, ...parameters.map(() => 0x7f), 0]),
+    ...section(2, [1, string('env'), string('memory'), 2, 0, 1]),
+    ...section(3, [1, 0]), ...section(7, [1, string('match'), 0, 0]),
+    ...section(10, [1, unsigned(code.length), code]),
+  ]);
+  return new WebAssembly.Instance(new WebAssembly.Module(module), { env: { memory } }).exports.match;
+}
 const DEFLATE_MATCH_KERNEL = buildDeflateMatchKernel(DEFLATE_PARSE_KERNEL.memory);
+function buildDeflateIndexedMatchKernel(memory) {
+  const unsigned = (value) => {
+    const bytes = [];
+    do { const byte = value & 127; value >>>= 7; bytes.push(byte | (value ? 128 : 0)); } while (value);
+    return bytes;
+  };
+  const constant = (value) => {
+    const bytes = [0x41];
+    do {
+      const byte = value & 127;
+      value >>= 7;
+      const done = (value === 0 && !(byte & 64)) || (value === -1 && (byte & 64));
+      bytes.push(byte | (done ? 0 : 128));
+      if (done) return bytes;
+    } while (true);
+  };
+  const parameters = ['raw', 'lengths', 'distances', 'nearby', 'shortest', 'head', 'prev', 'ends',
+    'symbols', 'size', 'budgetMax', 'cap128', 'cap64', 'cap16', 'ranks', 'head8', 'prev8', 'ranks8'];
+  const locals = ['pos', 'a', 'b', 'c', 'prefix', 'hash', 'maxLength', 'oldest', 'bestLength',
+    'bestDistance', 'first', 'closest', 'rankLimit', 'candidate', 'distance', 'length', 'closestCode', 'tailBase', 'tailOffset', 'candidateRank', 'priorCandidate', 'hash8', 'chain'];
+  const wideLocals = ['tailMask', 'bestTail'];
+  const indices = Object.fromEntries([...parameters, ...locals, ...wideLocals].map((name, i) => [name, i]));
+  const get = (name) => [0x20, indices[name]];
+  const set = (name, value) => [value, 0x21, indices[name]];
+  const op = (code, a, b) => [a, b, code];
+  const add = (a, b) => op(0x6a, a, b), sub = (a, b) => op(0x6b, a, b);
+  const and = (a, b) => op(0x71, a, b), or = (a, b) => op(0x72, a, b);
+  const shift = (a, bits) => op(0x74, a, constant(bits));
+  const eq = (a, b) => op(0x46, a, b), lt = (a, b) => op(0x48, a, b);
+  const choose = (test, yes, no) => [yes, no, test, 0x1b];
+  const when = (test, body) => [test, 0x04, 0x40, body, 0x0b];
+  const both = (a, b) => [a, 0x04, 0x7f, b, 0x05, constant(0), 0x0b];
+  const branch = (test, yes, no) => [test, 0x04, 0x40, yes, 0x05, no, 0x0b];
+  const loop = (test, body) => [0x02, 0x40, 0x03, 0x40, test, 0x45, 0x0d, 1, body, 0x0c, 0, 0x0b, 0x0b];
+  const min = (a, b) => choose(lt(a, b), a, b), max = (a, b) => choose(lt(a, b), b, a);
+  const address = (name, index, bits) => add(get(name), bits ? shift(index, bits) : index);
+  const load = (name, index, bits = 0) => [address(name, index, bits), [0x2d, 0x2f, 0x28][bits], bits, 0];
+  const word = (index) => [address('raw', index, 0), 0x28, 0, 0];
+  // A longer match must agree on the eight bytes ending at bestLength.
+  // Short matches mask every byte preceding the candidate.
+  // The workspace reserves 64 leading bytes, keeping that masked load in bounds.
+  const wideConstant = (value) => {
+    value = BigInt(value);
+    const bytes = [0x42];
+    while (true) {
+      const byte = Number(value & 127n);
+      value >>= 7n;
+      const done = (value === 0n && !(byte & 64)) || (value === -1n && (byte & 64));
+      bytes.push(byte | (done ? 0 : 128));
+      if (done) return bytes;
+    }
+  };
+  const tail64 = (index) => op(0x83, [add(get('tailBase'), index), 0x29, 0, 0], get('tailMask'));
+  const save = (name, index, value, bits = 2) => [address(name, index, bits), value, [0x3a, 0x3b, 0x36][bits], bits, 0];
+  const dist = (value) => op(0x76, value, constant(9));
+  const packed = () => or(shift(get('distance'), 9), get('length'));
+  const ring = (value) => and(value, constant(32767));
+  const nextCandidate = () => sub(load('chain', add(get('candidate'), get('tailOffset')), 2), get('tailOffset'));
+  const body = [
+    // Index the same three-byte hash chain at every position, including future
+    // tail positions. Ordinals let a tail-chain jump charge every skipped
+    // original candidate against the unchanged search budget.
+    set('pos', constant(0)),
+    loop(lt(add(get('pos'), constant(2)), get('size')), [
+      set('hash', op(0x76, op(0x6c, or(or(shift(load('raw', get('pos')), 16),
+        shift(load('raw', add(get('pos'), constant(1))), 8)), load('raw', add(get('pos'), constant(2)))),
+        constant(0x9e3779b1 | 0)), constant(15))),
+      set('candidate', load('head', get('hash'), 2)),
+      save('prev', get('pos'), get('candidate')),
+      branch(op(0x4e, get('candidate'), constant(0)),
+        save('ranks', get('pos'), add(load('ranks', get('candidate'), 2), constant(1))),
+        save('ranks', get('pos'), constant(1))),
+      save('head', get('hash'), get('pos')),
+      when(lt(add(get('pos'), constant(7)), get('size')), [
+        set('hash8', op(0x76, op(0x6c, op(0x73, word(get('pos')),
+          op(0x6c, word(add(get('pos'), constant(4))), constant(0x85ebca6b | 0))),
+          constant(0x9e3779b1 | 0)), constant(15))),
+        set('candidate', load('head8', get('hash8'), 2)),
+        save('prev8', get('pos'), get('candidate')),
+        branch(op(0x4e, get('candidate'), constant(0)),
+          save('ranks8', get('pos'), add(load('ranks8', get('candidate'), 2), constant(1))),
+          save('ranks8', get('pos'), constant(1))),
+        save('head8', get('hash8'), get('pos')),
+      ]),
+      set('pos', add(get('pos'), constant(1))),
+    ]),
+    set('pos', constant(0)),
+    loop(lt(add(get('pos'), constant(2)), get('size')), [
+      set('a', load('raw', get('pos'))), set('b', load('raw', add(get('pos'), constant(1)))),
+      set('c', load('raw', add(get('pos'), constant(2)))),
+      set('prefix', or(or(get('a'), shift(get('b'), 8)), shift(get('c'), 16))),
+      set('maxLength', min(constant(258), sub(get('size'), get('pos')))),
+      set('oldest', max(constant(0), sub(get('pos'), constant(32768)))),
+      set('tailMask', wideConstant(-1099511627776n)), set('bestLength', constant(2)), set('tailBase', sub(get('raw'), constant(5))), set('bestTail', tail64(get('pos'))), set('bestDistance', constant(0)),
+      set('first', constant(0)), set('closest', constant(0)), set('rankLimit', sub(load('ranks', get('pos'), 2), get('budgetMax'))),
+      set('chain', get('prev')), set('tailOffset', constant(0)),
+      set('candidate', load('prev', get('pos'), 2)),
+      loop(op(0x4e, get('candidate'), get('oldest')), [
+        // A candidate in the original hash bucket has an ordinal. The
+        // inclusive rankLimit is exactly the last ordinal its budget can visit.
+        // Different prefixes cannot match; skipping them never refunds budget.
+        when(op(0x47, and(word(get('candidate')), constant(0xffffff)), get('prefix')),
+          [set('candidate', nextCandidate()), 0x0c, 1]),
+        set('candidateRank', load('ranks', get('candidate'), 2)),
+        when(lt(get('candidateRank'), get('rankLimit')), [0x0c, 2]),
+        when(op(0x51, tail64(get('candidate')), get('bestTail')), [
+          set('distance', sub(get('pos'), get('candidate'))),
+          set('length', max(constant(3), sub(load('ends', get('distance'), 2), get('pos')))),
+          loop(op(0x4c, add(get('length'), constant(4)), get('maxLength')), [
+            // Stop the word loop without loading outside the raw stream.
+            when(op(0x47, word(add(get('candidate'), get('length'))), word(add(get('pos'), get('length')))), [0x0c, 2]),
+            set('length', add(get('length'), constant(4))),
+          ]),
+          loop(lt(get('length'), get('maxLength')), [
+            when(op(0x47, load('raw', add(get('candidate'), get('length'))), load('raw', add(get('pos'), get('length')))), [0x0c, 2]),
+            set('length', add(get('length'), constant(1))),
+          ]),
+          save('ends', get('distance'), add(get('pos'), get('length'))),
+          when(and(and(op(0x47, get('shortest'), constant(0)), eq(get('closest'), constant(0))),
+            op(0x4e, get('length'), constant(4))), set('closest', packed())),
+          when(lt(get('bestLength'), get('length')), [
+            when(or(eq(get('first'), constant(0)), eq(load('symbols', get('distance')), load('symbols', dist(get('first'))))),
+              set('first', packed())),
+            set('tailMask', op(0x86, wideConstant(-1), [shift(max(constant(0), sub(constant(7), get('length'))), 3), 0xad])), set('bestLength', get('length')), set('tailBase', sub(add(get('raw'), get('length')), constant(7))), set('bestTail', tail64(get('pos'))),
+            set('bestDistance', get('distance')),
+            branch(eq(get('length'), get('maxLength')), [0x0c, 4], [
+              when(op(0x4e, get('length'), constant(16)), set('rankLimit', max(get('rankLimit'), sub(get('candidateRank'),
+                choose(op(0x4e, get('length'), constant(128)), get('cap128'),
+                  choose(op(0x4e, get('length'), constant(64)), get('cap64'), get('cap16'))))))),
+            ]),
+            // Choose a traversal index, never a different search budget.
+            // A sparser eight-byte tail chain can skip failed comparisons;
+            // otherwise continue directly down the original three-byte chain.
+            branch(both(op(0x4e, get('length'), constant(7)),
+              lt(load('ranks8', sub(add(get('pos'), get('length')), constant(7)), 2),
+                op(0x76, load('ranks', get('pos'), 2), constant(2)))), [
+              set('chain', get('prev8')), set('tailOffset', sub(get('length'), constant(7))),
+              set('priorCandidate', get('candidate')),
+              set('candidate', sub(load('chain', add(get('pos'), get('tailOffset')), 2), get('tailOffset'))),
+              loop(op(0x4e, get('candidate'), get('priorCandidate')), set('candidate', nextCandidate())),
+            ], [
+              set('chain', get('prev')), set('tailOffset', constant(0)),
+              set('candidate', load('prev', get('candidate'), 2)),
+            ]),
+            0x0c, 2,
+          ]),
+        ]),
+        set('candidate', nextCandidate()),
+      ]),
+      when(get('bestDistance'), [
+        save('lengths', get('pos'), get('bestLength'), 1), save('distances', get('pos'), get('bestDistance'), 1),
+        when(op(0x47, dist(get('first')), get('bestDistance')), save('nearby', get('pos'), get('first'))),
+        set('closestCode', load('symbols', dist(get('closest')))),
+        when(and(op(0x47, get('closest'), constant(0)), and(
+          op(0x47, get('closestCode'), load('symbols', get('bestDistance'))),
+          op(0x47, get('closestCode'), load('symbols', dist(get('first')))))), save('shortest', get('pos'), get('closest'))),
+      ]),
+      set('pos', add(get('pos'), constant(1))),
+    ]),
+  ].flat(Infinity);
+  const string = (value) => [value.length, ...Buffer.from(value)];
+  const section = (id, contents) => { const bytes = contents.flat(Infinity); return [id, ...unsigned(bytes.length), ...bytes]; };
+  const code = [2, ...unsigned(locals.length), 0x7f, ...unsigned(wideLocals.length), 0x7e, ...body, 0x0b];
+  const module = new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [1, 0x60, parameters.length, ...parameters.map(() => 0x7f), 0]),
+    ...section(2, [1, string('env'), string('memory'), 2, 0, 1]),
+    ...section(3, [1, 0]), ...section(7, [1, string('match'), 0, 0]),
+    ...section(10, [1, unsigned(code.length), code]),
+  ]);
+  return new WebAssembly.Instance(new WebAssembly.Module(module), { env: { memory } }).exports.match;
+}
+const DEFLATE_INDEXED_MATCH_KERNEL = buildDeflateIndexedMatchKernel(DEFLATE_PARSE_KERNEL.memory);
+
 let parseWorkspace;
-function deflateParseWorkspace(raw, lengths, distances, nearby, shortest, parseLengths) {
-  if (parseWorkspace?.raw === raw && parseWorkspace.lengths === lengths) return parseWorkspace;
+function deflateParseWorkspace(raw) {
+  if (parseWorkspace?.raw === raw) return parseWorkspace;
+  const quick = raw.length >= 600000 && raw.length < 3000000;
+  const parseLengths = quick && raw.length > 1024 * 1024 ? QUICK_PARSE_LENGTHS : PARSE_LENGTHS;
   let next = 64; // Zero remains the null pointer for the optional shortest array.
   const fields = [];
   const field = (name, Type, count, source) => {
@@ -903,10 +1124,10 @@ function deflateParseWorkspace(raw, lengths, distances, nearby, shortest, parseL
     next += count * Type.BYTES_PER_ELEMENT;
   };
   field('raw', Uint8Array, raw.length, raw);
-  field('lengths', Uint16Array, raw.length, lengths);
-  field('distances', Uint16Array, raw.length, distances);
-  field('nearby', Uint32Array, raw.length, nearby);
-  if (shortest) field('shortest', Uint32Array, raw.length, shortest === true ? null : shortest);
+  field('lengths', Uint16Array, raw.length);
+  field('distances', Uint16Array, raw.length);
+  field('nearby', Uint32Array, raw.length);
+  if (raw.length < 1024 * 1024 || raw.length >= 3000000) field('shortest', Uint32Array, raw.length);
   field('choices', Uint32Array, raw.length);
   field('suffix', Uint32Array, raw.length + 1);
   field('literalCosts', Uint8Array, 286);
@@ -914,8 +1135,14 @@ function deflateParseWorkspace(raw, lengths, distances, nearby, shortest, parseL
   field('distanceCosts', Uint8Array, 30);
   field('distanceSymbols', Uint8Array, DISTANCE_SYMBOL.length, DISTANCE_SYMBOL);
   field('parseLengths', Uint16Array, parseLengths.length, parseLengths);
-  field('head', Int32Array, 1 << 17);
-  field('prev', Int32Array, DEFLATE_WINDOW);
+  field('matchHead', Int32Array, 1 << 17);
+  field('matchPrev', Int32Array, raw.length <= 4 * 1024 * 1024 ? Math.max(raw.length, DEFLATE_WINDOW) : DEFLATE_WINDOW);
+  if (raw.length <= 4 * 1024 * 1024) {
+    field('matchRanks', Uint32Array, raw.length);
+    field('matchPrev8', Int32Array, raw.length);
+    field('matchRanks8', Uint32Array, raw.length);
+    field('matchHead8', Int32Array, 1 << 17);
+  }
   field('matchEnds', Uint32Array, DEFLATE_WINDOW + 1);
   const { memory } = DEFLATE_PARSE_KERNEL;
   const pages = Math.ceil(next / 65536);
@@ -926,11 +1153,9 @@ function deflateParseWorkspace(raw, lengths, distances, nearby, shortest, parseL
     pointers[name] = offset;
     if (source) views[name].set(source);
   }
-  parseWorkspace = { raw, lengths, views, args: [pointers.raw, pointers.lengths, pointers.distances,
+  parseWorkspace = { raw, views, pointers, args: [pointers.raw, pointers.lengths, pointers.distances,
     pointers.nearby, pointers.shortest, pointers.choices, pointers.suffix, pointers.literalCosts,
     pointers.lengthCosts, pointers.distanceCosts, pointers.distanceSymbols, pointers.parseLengths] };
-  parseWorkspace.matchArgs = [pointers.raw, raw.length, pointers.lengths, pointers.distances,
-    pointers.nearby, pointers.shortest, pointers.head, pointers.prev, pointers.matchEnds, pointers.distanceSymbols];
   return parseWorkspace;
 }
 
@@ -944,18 +1169,25 @@ function optimalDeflateParse(raw, { lengths, distances, nearby, shortest }, choi
 
   const quick = raw.length >= 600000 && raw.length < 3000000;
   const parseLengths = quick && raw.length > 1024 * 1024 ? QUICK_PARSE_LENGTHS : PARSE_LENGTHS;
-  const nearCount = quick ? 2 : 5;
+  const nearCount = 8;
   // The literal-only path bounds every chosen cost by 15 * (end - start).
   // This conservative limit also keeps every trial sum and position in i32.
   // Larger inputs retain the JavaScript implementation below.
   if (raw.length <= 0x07ffffff) {
-    const { views, args } = deflateParseWorkspace(raw, lengths, distances, nearby, shortest, parseLengths);
-    views.literalCosts.set(literalCosts);
-    views.lengthCosts.set(lengthCosts);
-    views.distanceCosts.set(distanceCosts);
-    DEFLATE_PARSE_KERNEL.parse(...args, start, end, nearCount);
-    choices.set(views.choices.subarray(start, end), start);
-    suffixCost.set(views.suffix.subarray(start, end + 1), start);
+    const { views, args } = deflateParseWorkspace(raw);
+    const unchanged = parseWorkspace.lastStart === start && parseWorkspace.lastEnd === end &&
+      literalCosts.every((cost, i) => cost === views.literalCosts[i]) &&
+      lengthCosts.every((cost, i) => cost === views.lengthCosts[i]) &&
+      distanceCosts.every((cost, i) => cost === views.distanceCosts[i]);
+    if (!unchanged) {
+      views.literalCosts.set(literalCosts);
+      views.lengthCosts.set(lengthCosts);
+      views.distanceCosts.set(distanceCosts);
+      DEFLATE_PARSE_KERNEL.parse(...args, start, end, nearCount);
+      parseWorkspace.lastStart = start;
+      parseWorkspace.lastEnd = end;
+    }
+    if (choices !== views.choices) choices.set(views.choices.subarray(start, end), start);
     return { literals: literalCosts, offsets: distanceCodes };
   }
   suffixCost[end] = 0;
@@ -1178,7 +1410,7 @@ function deflateBlock(frequencies, end) {
 function deflateSplitTargets(raw) {
   const trials = [];
   if (raw.length < 2) return trials;
-  for (let blocks = 2; blocks <= 4; blocks++) {
+  for (let blocks = 2; blocks <= 6; blocks++) {
     trials.push(Array.from({ length: blocks - 1 }, (_, index) => raw.length * (index + 1) / blocks));
   }
 
@@ -1207,7 +1439,7 @@ function deflateSplitTargets(raw) {
     if (cuts.some((other) => Math.abs(cut - other) < 2 * window)) continue;
     cuts.push(cut);
     trials.push([...cuts].sort((a, b) => a - b));
-    if (cuts.length === 3) break;
+    if (cuts.length === 5) break;
   }
   return trials;
 }
@@ -1345,7 +1577,7 @@ function refineDeflateSplits(raw, choices, initial, recursive = false) {
   }
   if (recursive) {
     const candidates = new Map();
-    while (cuts.length < 13) {
+    while (cuts.length < 17) {
       let winner = -1, bestSplit;
       for (let i = 0; i + 1 < cuts.length; i++) {
         if (cuts[i + 1] - cuts[i] < 256) continue;
@@ -1437,10 +1669,12 @@ function adler32(raw) {
   return (b << 16 | a) >>> 0;
 }
 
-function ownDeflate(raw) {
-  const matches = findDeflateMatches(raw);
+function ownDeflate(raw, screenedBytes) {
+  // Keep compact streams deep and reinvest the faster parser in larger streams.
+  const searchScale = raw.length <= 1024 * 1024 ? (screenedBytes < 32768 ? 64 : 16) : 10;
+  const matches = findDeflateMatches(raw, searchScale);
   const choices = new Uint32Array(raw.length);
-  const suffixCost = new Uint32Array(raw.length + 1);
+  const suffixCost = raw.length > 0x07ffffff ? new Uint32Array(raw.length + 1) : null;
   lazyDeflateParse(matches.lengths, matches.distances, choices);
   let frequencies = deflateFrequencies(raw, choices);
   for (let iteration = 0; iteration < 2; iteration++) {
@@ -1450,21 +1684,17 @@ function ownDeflate(raw) {
 
   // Refine the whole-stream model before choosing block boundaries.
   if (raw.length >= 600000) {
-    const bestChoices = choices.slice();
-    let bestFrequencies = frequencies;
+    const trialChoices = raw.length <= 0x07ffffff
+      ? deflateParseWorkspace(raw).views.choices : new Uint32Array(raw.length);
     let bestBits = deflateBlock(frequencies, raw.length).bits;
     for (let iteration = 2; iteration < 4; iteration++) {
-      optimalDeflateParse(raw, matches, choices, suffixCost, frequencies);
-      frequencies = deflateFrequencies(raw, choices);
-      const bits = deflateBlock(frequencies, raw.length).bits;
-      if (bits >= bestBits) {
-        choices.set(bestChoices);
-        frequencies = bestFrequencies;
-        break;
-      }
+      optimalDeflateParse(raw, matches, trialChoices, suffixCost, frequencies);
+      const nextFrequencies = deflateFrequencies(raw, trialChoices);
+      const bits = deflateBlock(nextFrequencies, raw.length).bits;
+      if (bits >= bestBits) break;
       bestBits = bits;
-      bestChoices.set(choices);
-      bestFrequencies = frequencies;
+      choices.set(trialChoices);
+      frequencies = nextFrequencies;
     }
   }
 
@@ -1481,8 +1711,11 @@ function ownDeflate(raw) {
   best = refineDeflateSplits(raw, best.choices, best, true);
 
   if (best.blocks.length > 1 || raw.length >= 600000) {
-    const blockChoices = best.choices.slice();
-    const trialChoices = new Uint32Array(raw.length);
+    // Each block keeps its boundaries and accepts only strict improvements.
+    // Consequently their total never regresses, so no rollback copy is needed.
+    const blockChoices = best.choices;
+    const trialChoices = raw.length <= 0x07ffffff
+      ? deflateParseWorkspace(raw).views.choices : new Uint32Array(raw.length);
     const blocks = [];
     let start = 0;
     let bits = 0;
@@ -1513,7 +1746,38 @@ function ownDeflate(raw) {
     if (bits < best.bits) best = { blocks, bits, choices: blockChoices };
   }
 
-  best = refineDeflateSplits(raw, best.choices, best, true);
+  // Reparse only blocks whose final boundary refinement changed their range.
+  const finalSplit = refineDeflateSplits(raw, best.choices, best, true);
+  if ((raw.length > 1024 * 1024 || screenedBytes >= 32768) && finalSplit !== best) {
+    const originalRanges = new Set();
+    let start = 0;
+    for (const block of best.blocks) {
+      originalRanges.add(start + ':' + block.end);
+      start = block.end;
+    }
+    const trialChoices = raw.length <= 0x07ffffff
+      ? deflateParseWorkspace(raw).views.choices : new Uint32Array(raw.length);
+    const blocks = [];
+    let bits = 0;
+    start = 0;
+    for (const original of finalSplit.blocks) {
+      let block = original;
+      const end = block.end;
+      if (!originalRanges.has(start + ':' + end)) {
+        const frequencies = deflateFrequencies(raw, finalSplit.choices, start, end);
+        optimalDeflateParse(raw, matches, trialChoices, suffixCost, frequencies, start, end);
+        const next = deflateBlock(deflateFrequencies(raw, trialChoices, start, end), end);
+        if (next.bits < block.bits) {
+          block = next;
+          finalSplit.choices.set(trialChoices.subarray(start, end), start);
+        }
+      }
+      blocks.push(block);
+      bits += block.bits;
+      start = end;
+    }
+    best = { blocks, bits, choices: finalSplit.choices };
+  } else best = finalSplit;
 
   for (const block of best.blocks) {
     if (!block.header) continue;
@@ -1558,32 +1822,34 @@ function ownDeflate(raw) {
 function groupedFilters(samples, width, height, bpp, baseline, groupRows = 16) {
   const stride = width * bpp;
   const rowSize = stride + 1;
-  const fixed = Array.from({ length: 5 }, () => new Uint8Array(rowSize * height));
+  // Score one band at a time so the five filter alternatives can share scratch.
+  const fixed = Array.from({ length: 5 }, () => new Uint8Array(rowSize * Math.min(groupRows, height)));
   const trials = Array.from({ length: 5 }, () => new Uint8Array(stride));
   let previous = new Uint8Array(stride);
-  for (let y = 0; y < height; y++) {
-    const row = samples.subarray(y * stride, (y + 1) * stride);
-    trials[0] = row;
-    filterRow(row, previous, bpp, trials[1], trials[2], trials[3], trials[4]);
-    for (let type = 0; type < 5; type++) {
-      fixed[type][y * rowSize] = type;
-      fixed[type].set(trials[type], y * rowSize + 1);
-    }
-    previous = row;
-  }
-  const candidates = [baseline, ...fixed];
   const raw = new Uint8Array(baseline.length);
   for (let y = 0; y < height; y += groupRows) {
+    const endRow = Math.min(height, y + groupRows);
+    for (let rowIndex = y; rowIndex < endRow; rowIndex++) {
+      const row = samples.subarray(rowIndex * stride, (rowIndex + 1) * stride);
+      trials[0] = row;
+      filterRow(row, previous, bpp, trials[1], trials[2], trials[3], trials[4]);
+      const offset = (rowIndex - y) * rowSize;
+      for (let type = 0; type < 5; type++) {
+        fixed[type][offset] = type;
+        fixed[type].set(trials[type], offset + 1);
+      }
+      previous = row;
+    }
     const start = y * rowSize;
-    const end = Math.min(height, y + groupRows) * rowSize;
+    const end = endRow * rowSize;
     const options = { level: 6, memLevel: 5,
       dictionary: raw.subarray(Math.max(0, start - 32768), start) };
     let bestCost = Infinity;
     let best;
     const baselineGroup = baseline.subarray(start, end);
-    for (const candidate of candidates) {
-      const group = candidate.subarray(start, end);
-      if (candidate !== baseline && sameRowFilters(group, baselineGroup, rowSize)) continue;
+    const candidates = [baselineGroup, ...fixed.map((candidate) => candidate.subarray(0, end - start))];
+    for (const group of candidates) {
+      if (group !== baselineGroup && sameRowFilters(group, baselineGroup, rowSize)) continue;
       const cost = deflateRawSync(group, options).length;
       if (cost < bestCost) {
         bestCost = cost;
@@ -1598,19 +1864,29 @@ function groupedFilters(samples, width, height, bpp, baseline, groupRows = 16) {
 function encodePng({ width, height, rgba }) {
   let best;
   let bestSize = Infinity;
+  let bestProbeSize = Infinity;
   for (const { type, samples, palette, transparency } of colourForms(rgba)) {
     const overhead = PNG_FIXED_BYTES + (palette ? 12 + palette.length : 0)
       + (transparency ? 12 + transparency.length : 0);
     const { streams, paethRaw } = filteredCandidates(samples, width, height, CHANNELS[type]);
     let winnerRaw;
     let winnerCompressed;
-    for (const raw of streams) {
+    // Use a cheap probe to avoid expensive trials of clearly worse filters.
+    const probeSizes = streams.map((raw) => deflateSync(raw, { level: 1, memLevel: 8 }).length);
+    const probeSize = Math.min(...probeSizes) + overhead;
+    if (probeSize > bestProbeSize * 1.20) continue;
+    const probeLimit = Math.min(...probeSizes) * 1.20;
+    for (let streamIndex = 0; streamIndex < streams.length; streamIndex++) {
+      if (probeSizes[streamIndex] > probeLimit) continue;
+      const raw = streams[streamIndex];
       const compressed = deflateSync(raw, DEFLATE_OPTIONS);
       if (!winnerCompressed || compressed.length < winnerCompressed.length) {
         winnerRaw = raw;
         winnerCompressed = compressed;
       }
     }
+    // A distant colour-form runner-up rarely recovers with the option ladder.
+    if (overhead + winnerCompressed.length > bestSize * 1.05) continue;
     for (const options of WINNER_DEFLATE_OPTIONS) {
       if (options.strategy === constants.Z_FILTERED && winnerRaw === streams[0]) continue;
       if (options.memLevel === 8 && winnerCompressed.length < 32768) continue;
@@ -1629,6 +1905,7 @@ function encodePng({ width, height, rgba }) {
     if (size < bestSize) {
       best = { type, samples, raw: winnerRaw, compressed: winnerCompressed, palette, transparency };
       bestSize = size;
+      bestProbeSize = probeSize;
     }
   }
   // Restrict the additional filter search to the winning color form.
@@ -1650,11 +1927,14 @@ function encodePng({ width, height, rgba }) {
   }
   let compressed = best.compressed;
   try {
-    const own = ownDeflate(best.raw);
+    const own = ownDeflate(best.raw, best.compressed.length);
     const restored = inflateSync(own, { maxOutputLength: best.raw.length });
     if (restored.equals(best.raw) && own.length < compressed.length) compressed = own;
   } catch {
     // Fall back to the ladder's zlib stream if compression or verification fails.
+  } finally {
+    // Keep the WASM allocation, but release references to the completed image.
+    parseWorkspace = undefined;
   }
   return writePng(width, height, best.type, compressed, best.palette, best.transparency);
 }
