@@ -12,7 +12,7 @@ Losslessly recompresses 1280×720 RGBA PNG screenshots. It reads `/input/<id>/im
 
 It screens PNG colour forms, including palettes with transparent-first orderings, grey, grey+alpha, RGB, RGBA, and tRNS-key forms. It tries per-row filter heuristics (minimum-sum, minimum-entropy, and fewest distinct byte pairs) and fixed filters, using zlib level-9 trials and comparing complete PNG sizes.
 
-Its own Zopfli-style DEFLATE encoder uses hash-chain LZ77, cost-model optimal parsing, and block splitting with a per-block Huffman choice. It verifies the result by re-inflation and keeps it only when it produces a smaller PNG. The output is deterministic, with two runs producing byte-identical files. Practice-set score was **758,008 / 1,000,000**.
+Its own Zopfli-style DEFLATE encoder uses hash-chain LZ77, cost-model optimal parsing, and block splitting with a per-block Huffman choice. It verifies the result by re-inflation and keeps it only when it produces a smaller PNG. The output is deterministic, with two runs producing byte-identical files. Practice-set score was **731,867 / 1,000,000**.
 
 ## License
 
